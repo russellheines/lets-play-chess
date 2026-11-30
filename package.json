@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "test": "node --test",
     "test:watch": "node --test --watch",
-    "predeploy": "npm run build",
+    "predeploy": "npm run build && rm -f dist/assets/*.wasm",
     "deploy": "gh-pages -d dist"
   },
   "dependencies": {
