@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { Chess } from 'chess.js';
-import { evaluate, minimax, alphabeta, chooseComputerMove } from './computerPlayer.js';
+import { evaluate, minimax, alphabeta, computerPlayerMove } from './computerPlayer.js';
 
 describe('evaluate()', () => {
   it('returns 0 for the starting position', () => {
@@ -51,11 +51,11 @@ describe('minimax() vs alphabeta() equivalence', () => {
   }
 });
 
-describe('Tactical puzzles & chooseComputerMove()', () => {
+describe('Tactical puzzles & computerPlayerMove()', () => {
   it('captures an undefended Queen', () => {
     // White rook on d1 can capture undefended Black queen on d5
     const fen = '4k3/8/8/3q4/8/8/8/3RK3 w - - 0 1';
-    const move = chooseComputerMove(fen);
+    const move = computerPlayerMove(fen);
     assert.equal(move.from, 'd1');
     assert.equal(move.to, 'd5');
   });
@@ -63,7 +63,7 @@ describe('Tactical puzzles & chooseComputerMove()', () => {
   it('avoids hanging its own Queen', () => {
     // White queen on d5 is attacked by Black pawn on c6; White must move it away
     const fen = '4k3/8/2p5/3Q4/8/8/8/4K3 w - - 0 1';
-    const move = chooseComputerMove(fen);
+    const move = computerPlayerMove(fen);
     assert.equal(move.from, 'd5');
     assert.notEqual(move.to, 'c6'); // Should not trade Queen for a Pawn
   });
@@ -71,10 +71,10 @@ describe('Tactical puzzles & chooseComputerMove()', () => {
   it('returns null when the game is over (checkmate or stalemate)', () => {
     // Fool's mate (Black checkmated White)
     const checkmateFen = 'rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3';
-    assert.equal(chooseComputerMove(checkmateFen), null);
+    assert.equal(computerPlayerMove(checkmateFen), null);
 
     // Stalemate
     const stalemateFen = '7k/5Q2/6K1/8/8/8/8/8 b - - 0 1';
-    assert.equal(chooseComputerMove(stalemateFen), null);
+    assert.equal(computerPlayerMove(stalemateFen), null);
   });
 });

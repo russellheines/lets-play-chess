@@ -49,10 +49,11 @@ function App() {
   const workerRef = useRef(null);
   const requestIdRef = useRef(0);
 
+
   // Spin up the Web Worker once on mount and terminate on unmount
   useEffect(() => {
     const worker = new Worker(
-      new URL('./engine/computerWorker.js', import.meta.url),
+      new URL('./engine/worker.js', import.meta.url),
       { type: 'module' }
     );
 

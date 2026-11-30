@@ -28,7 +28,6 @@
   -webkit-tap-highlight-color: transparent; /* Removes gray flash on iOS tap */
 }
 
-/* Lichess default "Brown" board theme */
 .square.light {
   background-color: #f0d9b5;
 }
@@ -83,7 +82,7 @@
   pointer-events: none;
 }
 
-/* Lichess King-in-check radial red glow (fades cleanly to the square color, never black) */
+/* Lichess King-in-check radial red glow */
 .square.in-check {
   background-image: radial-gradient(
     ellipse at center,
@@ -92,7 +91,6 @@
     rgba(231, 0, 0, 0) 80%
   );
 }
-
 
 /* Lichess center dot on empty legal destination squares */
 .square.dest-move::after {

@@ -173,9 +173,6 @@ function move_minimax(chessjs) {
     console.log("minimax evaluations: " + result.evaluations);
     
     if (!best) {
-        //const moves = chessjs.moves({verbose: true});
-        //best = moves[Math.floor(Math.random() * moves.length)];
-        console.log("no best!");
         return null;
     }
 
@@ -188,9 +185,6 @@ function move_alphabeta(chessjs) {
     console.log("minimax evaluations: " + result.evaluations);
 
     if (!best) {
-        //const moves = chessjs.moves({verbose: true});
-        //best = moves[Math.floor(Math.random() * moves.length)];
-        console.log("no best!");
         return null;
     }
 
@@ -203,12 +197,12 @@ function move_alphabeta(chessjs) {
  * @param {string} fen - Current board FEN
  * @returns {import('chess.js').Move | null}
  */
-function chooseComputerMove(fen) {
+function computerPlayerMove(fen) {
   const game = new Chess(fen);
   if (game.isGameOver()) return null;
-  return move_random(game);
+//  return move_random(game);
 //  return move_minimax(game);
-//  return move_alphabeta(game);  
+  return move_alphabeta(game);  
 }
 
-export { evaluate, minimax, alphabeta, chooseComputerMove };
+export { evaluate, minimax, alphabeta, computerPlayerMove };
