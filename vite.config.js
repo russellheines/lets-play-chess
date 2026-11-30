@@ -5,4 +5,7 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   plugins: [react()],
   base: '/lets-play-chess/',
+  optimizeDeps: {
+    exclude: ['onnxruntime-web'],
+  },
 })
