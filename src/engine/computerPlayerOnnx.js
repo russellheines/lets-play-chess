@@ -13,8 +13,8 @@ let session = null;
 async function getSession() {
   if (!session) {
     //const modelUrl = `${import.meta.env.BASE_URL}models/dummy_chess.onnx`;
-    //const modelUrl = `${import.meta.env.BASE_URL}models/chess_policy_network.onnx`;
-    const modelUrl = `${import.meta.env.BASE_URL}models/chess_value_network.onnx`;
+    const modelUrl = `${import.meta.env.BASE_URL}models/chess_policy_network.onnx`;
+    //const modelUrl = `${import.meta.env.BASE_URL}models/chess_value_network.onnx`;
     session = await ort.InferenceSession.create(modelUrl, {
       executionProviders: ['wasm'],
     });
@@ -22,21 +22,6 @@ async function getSession() {
   return session;
 }
 
-/**
- * Selects the best move for a given FEN position using a single-pass policy network
- * with deterministic greedy (argmax) selection.
- *
- * How it works:
- * 1. Encodes the current board state into a (1, 13, 8, 8) tensor and runs a single
- *    ONNX inference call to predict raw move logits across all 4,096 (64 x 64)
- *    origin-destination square pairs.
- * 2. Maps each legal move's `from` and `to` squares to its corresponding index
- *    (`fromIdx * 64 + toIdx`) to filter out illegal moves.
- * 3. Deterministically returns the legal move with the highest raw logit score.
- *
- * @param {string} fen - The current board position in FEN notation.
- * @returns {Promise<object|null>} The chosen chess.js verbose move object, or null if no legal moves exist.
- */
 async function getBestMoveFromPolicyNetwork(fen) {
   const chess = new Chess(fen);
   const legalMoves = chess.moves({ verbose: true });
@@ -44,113 +29,234 @@ async function getBestMoveFromPolicyNetwork(fen) {
   if (legalMoves.length === 0) return null;
   if (legalMoves.length === 1) return legalMoves[0];
 
+  const batchSize = 1;
+  const batchData = new Float32Array(batchSize * 13 * 8 * 8);
+
+  // 1. Generate the board tensor
+  const encoded = encodeBoard(chess);
+  batchData.set(encoded);
+
+  // 2. Run inference
   const inferenceSession = await getSession();
-  const boardData = encodeBoard(chess);
-  const boardTensor = new ort.Tensor('float32', boardData, [1, 13, 8, 8]);
-  
-  const results = await inferenceSession.run({ board: boardTensor });
+  const inputTensor = new ort.Tensor('float32', batchData, [batchSize, 13, 8, 8]);
+  const results = await inferenceSession.run({ board: inputTensor });
   const logits = results.move_logits.data;
+  
+  // 3. Pair each legal move with its raw logit and sort highest first
+  const sortedMoves = legalMoves
+    .map((move) => {
+      const fromIdx = squareToIndex(move.from);
+      const toIdx = squareToIndex(move.to);
+      const moveIndex = fromIdx * 64 + toIdx;
 
-  let bestMove = legalMoves[0];
-  let bestScore = -Infinity;
+      return {
+        move, // Keeps the full chess.js verbose move object
+        logit: logits[moveIndex],
+      };
+    })
+    .sort((a, b) => b.logit - a.logit);
 
-  for (const move of legalMoves) {
-    const fromIdx = squareToIndex(move.from);
-    const toIdx = squareToIndex(move.to);
-    const moveIndex = fromIdx * 64 + toIdx;
+  // 4. Log the top 3 moves and their raw logits
+  console.log(
+    sortedMoves.slice(0, 3).map(({ move, logit }) => ({
+      san: move.san,
+      logit,
+    }))
+  );
 
-    const score = logits[moveIndex];
-    if (score > bestScore) {
-      bestScore = score;
-      bestMove = move;
-    }
-  }
-
-  return bestMove;
+  return sortedMoves[0].move;
 }
 
 /**
- * Selects the best move for a given FEN position using a batched value network
- * and top-k sampling with a blunder guard.
- *
- * How it works:
- * 1. Evaluates all legal next-move board states in a single batched ONNX inference call.
- *    The value network outputs a score in [-1, 1] representing White's expected outcome
- *    (+1 = White winning, 0 = draw, -1 = Black winning), which is sign-flipped when
- *    it is Black's turn so higher values always favor the active player.
- * 2. Plays immediate checkmates right away without running network inference.
- * 3. Uses top-k sampling (k = 3) with a blunder guard of 0.15 (on the [-1, 1] scale),
- *    randomly selecting among up to the top 3 moves that score within 0.15 of the best move.
- *
- * @param {string} fen - The current board position in FEN notation.
- * @returns {Promise<object|null>} The chosen chess.js verbose move object, or null if no legal moves exist.
+ * Evaluates all legal moves from the current board state in a single ONNX batch.
+ * Returns moves sorted best-first for the active player.
  */
+async function evaluateLegalMoves(chess) {
+  const legalMoves = chess.moves({ verbose: true });
+  if (legalMoves.length === 0) return [];
+
+  const isWhiteTurn = chess.turn() === 'w';
+  const scoredMoves = [];
+  const movesToEvaluate = [];
+
+  // 1. Separate immediate terminal states from positions needing ONNX inference
+  for (const move of legalMoves) {
+    chess.move(move);
+
+    if (chess.isCheckmate()) {
+      // Immediate win for the side that just moved
+      scoredMoves.push({ move, score: isWhiteTurn ? 100 : -100 });
+    } else if (chess.isDraw()) {
+      scoredMoves.push({ move, score: 0 });
+    } else {
+      movesToEvaluate.push({
+        move,
+        encoded: encodeBoard(chess),
+      });
+    }
+
+    chess.undo();
+  }
+
+  // 2. Run a single batched ONNX inference for all non-terminal moves
+  if (movesToEvaluate.length > 0) {
+    const batchSize = movesToEvaluate.length;
+    const batchData = new Float32Array(batchSize * 13 * 8 * 8);
+
+    for (let i = 0; i < batchSize; i++) {
+      batchData.set(movesToEvaluate[i].encoded, i * 832);
+    }
+
+    const inferenceSession = await getSession();
+    const inputTensor = new ort.Tensor('float32', batchData, [batchSize, 13, 8, 8]);
+    const results = await inferenceSession.run({ board: inputTensor });
+    const values = results.value.data;
+
+    for (let i = 0; i < batchSize; i++) {
+      scoredMoves.push({
+        move: movesToEvaluate[i].move,
+        score: Number(values[i].toFixed(4)),
+      });
+    }
+  }
+
+  // 3. Sort best-first from the active player's perspective
+  return scoredMoves.sort((a, b) =>
+    isWhiteTurn ? b.score - a.score : a.score - b.score
+  );
+}
+
+const PIECE_VALUES = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+
+function orderMovesFast(moves) {
+  return moves.sort((a, b) => {
+    const scoreA =
+      (a.captured ? 10 * PIECE_VALUES[a.captured] - PIECE_VALUES[a.piece] : 0) +
+      (a.promotion ? 8 : 0);
+    const scoreB =
+      (b.captured ? 10 * PIECE_VALUES[b.captured] - PIECE_VALUES[b.piece] : 0) +
+      (b.promotion ? 8 : 0);
+    return scoreB - scoreA;
+  });
+}
+
+// A. Standalone 1-ply move selection
 async function getBestMoveFromValueNetwork(fen) {
+  const chess = new Chess(fen);
+  const sortedMoves = await evaluateLegalMoves(chess);
+
+  if (sortedMoves.length === 0) return null;
+
+  console.log(
+    sortedMoves.slice(0, 3).map(({ move, score }) => ({
+      san: move.san,
+      score,
+    }))
+  );
+
+  return sortedMoves[0].move;
+}
+
+// B. Alpha-Beta search stopping at depth === 1
+async function alphabeta(chess, depth, alpha, beta, isMaximizing) {
+  if (chess.isCheckmate()) return isMaximizing ? -100 : 100;
+  if (chess.isDraw()) return 0;
+
+  // At depth === 1, evaluate all legal moves in one batch and return the best score
+  if (depth === 1) {
+    const sortedMoves = await evaluateLegalMoves(chess);
+    return sortedMoves[0].score; // Already sorted highest for White, lowest for Black
+  }
+
+  // Generate and sort internal moves using MVV-LVA before recursing
+  const legalMoves = orderMovesFast(chess.moves({ verbose: true }));
+  
+  if (isMaximizing) {
+    let maxEval = -Infinity;
+    for (const move of legalMoves) {
+      chess.move(move);
+      const evaluation = await alphabeta(chess, depth - 1, alpha, beta, false);
+      chess.undo();
+      maxEval = Math.max(maxEval, evaluation);
+      alpha = Math.max(alpha, evaluation);
+      if (beta <= alpha) break;
+    }
+    return maxEval;
+  } else {
+    let minEval = Infinity;
+    for (const move of legalMoves) {
+      chess.move(move);
+      const evaluation = await alphabeta(chess, depth - 1, alpha, beta, true);
+      chess.undo();
+      minEval = Math.min(minEval, evaluation);
+      beta = Math.min(beta, evaluation);
+      if (beta <= alpha) break;
+    }
+    return minEval;
+  }
+}
+
+/**
+ * Finds the best move using Alpha-Beta search with batched leaf evaluation.
+ *
+ * @param {string} fen - Current board FEN
+ * @param {number} depth - Total search depth in plies (must be >= 1)
+ * @returns {Promise<object|null>} Best chess.js verbose move object
+ */
+async function getBestMoveWithAlphaBeta(fen, depth = 2) {
   const chess = new Chess(fen);
   const legalMoves = chess.moves({ verbose: true });
 
   if (legalMoves.length === 0) return null;
   if (legalMoves.length === 1) return legalMoves[0];
 
-  const batchSize = legalMoves.length;
-  const batchData = new Float32Array(batchSize * 13 * 8 * 8);
-
-  // 1. Generate the board tensor for every legal move
-  for (let i = 0; i < batchSize; i++) {
-    chess.move(legalMoves[i]);
-
-    if (chess.isCheckmate()) {
-      chess.undo();
-      console.log(`Turn: ${chess.turn()} | Checkmate found: ${legalMoves[i].san}`);
-      return legalMoves[i];
-    }
-
-    const encoded = encodeBoard(chess);
-    batchData.set(encoded, i * 832);
-    chess.undo();
+  // For depth 1, evaluateLegalMoves already handles the 1-ply batch directly
+  if (depth <= 1) {
+    const sortedMoves = await evaluateLegalMoves(chess);
+    return sortedMoves[0].move;
   }
 
-  // 2. Run batched inference
-  const inferenceSession = await getSession();
-  const inputTensor = new ort.Tensor('float32', batchData, [batchSize, 13, 8, 8]);
-  const results = await inferenceSession.run({ board: inputTensor });
-  const values = results.value.data;
-
-  // 3. Pair moves with raw & player-oriented scores, sorted best to worst
   const isWhiteTurn = chess.turn() === 'w';
-  const scoredMoves = legalMoves
-    .map((m, i) => ({
-      moveObj: m,
-      move: m.san,
-      rawScore: Number(values[i].toFixed(4)),
-      oriented: isWhiteTurn ? values[i] : -values[i],
-    }))
-    .sort((a, b) => b.oriented - a.oriented);
+  let bestMove = null;
+  let bestScore = isWhiteTurn ? -Infinity : Infinity;
+  let alpha = -Infinity;
+  let beta = Infinity;
 
-  const maxScore = scoredMoves[0].oriented;
+  // Order root moves using MVV-LVA
+  const orderedRootMoves = orderMovesFast(legalMoves);
+  
+  for (const move of orderedRootMoves) {
+    chess.move(move);
+    // Search depth - 1 plies deeper for the opponent
+    const score = await alphabeta(chess, depth - 1, alpha, beta, !isWhiteTurn);
+    chess.undo();
 
-  // 4. Filter to top 3 moves within the 0.15 blunder guard
-  const candidates = scoredMoves
-    .filter((item) => maxScore - item.oriented <= 0.1) // was 0.15
-    .slice(0, 3);
+    if (isWhiteTurn) {
+      if (score > bestScore) {
+        bestScore = score;
+        bestMove = move;
+      }
+      alpha = Math.max(alpha, score);
+    } else {
+      if (score < bestScore) {
+        bestScore = score;
+        bestMove = move;
+      }
+      beta = Math.min(beta, score);
+    }
+  }
 
-  // Log all moves (or just candidates)
-  console.log(
-    `Turn: ${chess.turn()} | Candidates:`,
-    candidates.map(({ move, rawScore }) => ({ move, rawScore }))
-  );
-
-  // 5. Pick randomly from the qualifying top candidates
-  const chosen = candidates[Math.floor(Math.random() * candidates.length)];
-  return chosen.moveObj;
+  console.log(`Depth ${depth} best move: ${bestMove.san} (score: ${bestScore})`);
+  return bestMove;
 }
 
 /**
  * Runs ONNX inference, masks out illegal moves, and picks the highest-scoring legal move.
  */
 async function computerPlayerOnnxMove(fen) {
-  //return getBestMoveFromPolicyNetwork(fen);
-  return getBestMoveFromValueNetwork(fen);
+  return getBestMoveFromPolicyNetwork(fen);
+  //return getBestMoveFromValueNetwork(fen);
+  //return getBestMoveWithAlphaBeta(fen);
 }
 
 export { computerPlayerOnnxMove };
